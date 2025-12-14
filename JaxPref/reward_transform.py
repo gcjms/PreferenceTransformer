@@ -315,10 +315,20 @@ def load_queries_with_indices(env, dataset, num_query, len_query, label_type, sa
         # counter part of human label for comparing with human label.
         batch['labels'] = rational_labels
     else:
-        human_labels = np.zeros((len(saved_labels), 2))
-        human_labels[np.array(saved_labels)==0,0] = 1.
-        human_labels[np.array(saved_labels)==1,1] = 1.
-        human_labels[np.array(saved_labels)==-1] = 0.5
+        # human_labels = np.zeros((len(saved_labels), 2))
+        # human_labels[np.array(saved_labels)==0,0] = 1.
+        # human_labels[np.array(saved_labels)==1,1] = 1.
+        # human_labels[np.array(saved_labels)==-1] = 0.5
+        # 重新根据 saved_labels 构造 one-hot 的 human_labels，避免索引维度错误
+        labels_np = np.array(saved_labels)
+        # 不管原来是 (N,), (N,1) 还是别的，先拉平成 (N,)
+        labels_np = labels_np.reshape(-1)
+
+        # human_labels 形状：[num_query, 2]，0 -> [1, 0], 1 -> [0, 1]
+        human_labels = np.zeros((labels_np.shape[0], 2), dtype=np.float32)
+        human_labels[labels_np == 0, 0] = 1.0
+        human_labels[labels_np == 1, 1] = 1.0
+
         human_labels = human_labels[query_range]
         batch['labels'] = human_labels
     batch['script_labels'] = rational_labels

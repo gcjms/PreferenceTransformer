@@ -5,7 +5,7 @@ from collections import defaultdict
 import numpy as np
 
 import transformers
-
+import d4rl
 import gym
 import wrappers as wrappers
 
@@ -14,10 +14,15 @@ import absl.flags
 from flax.training.early_stopping import EarlyStopping
 from flaxmodels.flaxmodels.lstm.lstm import LSTMRewardModel
 from flaxmodels.flaxmodels.gpt2.trajectory_gpt2 import TransRewardModel
-
-import robosuite as suite
-from robosuite.wrappers import GymWrapper
-import robomimic.utils.env_utils as EnvUtils
+try:
+    import robosuite as suite
+    from robosuite.wrappers import GymWrapper
+    import robomimic.utils.env_utils as EnvUtils
+except Exception as e:
+    print("Warning: robosuite import failed, robosuite 功能将被禁用:", e)
+    suite = None
+    GymWrapper = None
+    EnvUtils = None
 
 from .sampler import TrajSampler
 from .jax_utils import batch_to_jax
@@ -87,7 +92,7 @@ FLAGS_DEF = define_flags_with_default(
 
 def main(_):
     FLAGS = absl.flags.FLAGS
-
+    # 第一阶段：准备原材料（环境与离线数据）
     variant = get_user_flags(FLAGS, FLAGS_DEF)
 
     save_dir = FLAGS.logging.output_dir + '/' + FLAGS.env
@@ -144,8 +149,10 @@ def main(_):
     dataset['actions'] = np.clip(dataset['actions'], -FLAGS.clip_action, FLAGS.clip_action)
     # use fixed seed for collecting segments.
     set_random_seed(FLAGS.data_seed)
-
+ 
     print("load saved indices.")
+    
+    # 第二阶段：构建“偏好数据集”（最乱但也最核心的部分
     if 'dense' in FLAGS.env:
         env = "-".join(FLAGS.env.split("-")[:-2] + [FLAGS.env.split("-")[-1]])
     elif FLAGS.robosuite:
@@ -190,7 +197,7 @@ def main(_):
             gym_env, dataset, int(FLAGS.num_query * 0.1), FLAGS.query_len,
             label_type=label_type, saved_indices=[human_indices, human_indices_2], saved_labels=human_labels,
             balance=FLAGS.balance, topk=FLAGS.topk, scripted_teacher=True, window=FLAGS.window, 
-            feedback_random=FLAGS.feedback_random, pref_attn_n_head=FLAGS.transformer.pref_attn_n_head, true_eval=true_eval)
+            feedback_random=FLAGS.feedback_random, pref_attn_n_head=FLAGS.transformer.n_head, true_eval=true_eval)
 
     set_random_seed(FLAGS.seed)
     observation_dim = gym_env.observation_space.shape[0]
@@ -204,19 +211,30 @@ def main(_):
 
     early_stop = EarlyStopping(min_delta=FLAGS.min_delta, patience=FLAGS.patience)
 
+    # 第二阶段：构建“偏好数据集”（最乱但也最核心的部分
+
+    # MLP网络 最简单的全连接
     if FLAGS.model_type == "MR":
         rf = FullyConnectedQFunction(observation_dim, action_dim, FLAGS.reward_arch, FLAGS.orthogonal_init, FLAGS.activations, FLAGS.activation_final)
         reward_model = MR(FLAGS.reward, rf)
-
+    # 本文重点的transformer
     elif FLAGS.model_type == "PrefTransformer":
         total_epochs = FLAGS.n_epochs
+        # 1. 创建GPT2配置对象
         config = transformers.GPT2Config(
-            **FLAGS.transformer
+            **FLAGS.transformer  # 包含n_layer, embd_dim, n_head等参数
         )
         config.warmup_steps = int(total_epochs * 0.1 * interval)
         config.total_steps = total_epochs * interval
 
+        # 2. 创建TransRewardModel实例(底层Transformer网络架构) 调用setup时初始化参数，这里的trans就是一张图纸
+        # trans是一个Flax神经网络模型,负责从(state,action,timestep)序列预测奖励
         trans = TransRewardModel(config=config, observation_dim=observation_dim, action_dim=action_dim, activation=FLAGS.activations, activation_final=FLAGS.activation_final)
+        
+        # 3. 创建PrefTransformer实例(训练管理器)
+        # ⚠️ 这里调用的是 PrefTransformer.__init__() 方法!
+        # 将trans包装起来,添加训练逻辑(优化器、损失函数、训练循环等)
+        # 在__init__中会调用 trans.init() 来初始化网络参数
         reward_model = PrefTransformer(config, trans)
 
     elif FLAGS.model_type == "NMR":
@@ -238,23 +256,40 @@ def main(_):
         train_loss = "reward/trans_loss"
 
     criteria_key = None
+    # 训练和早停
     for epoch in range(FLAGS.n_epochs + 1):
         metrics = defaultdict(list)
         metrics['epoch'] = epoch
         if epoch:
             # train phase
+            # 这行代码的作用：将pref_dataset中的数据索引进行随机打乱，生成一个新的索引数组shuffled_idx
+            # 这样在后续的训练过程中，可以通过这个打乱后的索引来随机抽取数据，避免模型过拟合于数据的原始顺序
             shuffled_idx = np.random.permutation(pref_dataset["observations"].shape[0])
+            # interval是一个整数，表示将整个偏好数据集分成多少个批次进行训练
+            # interval的计算方式是将数据集的总大小除以每个批次的大小(FLAGS.batch_size)，然后向上取整
+            # interval的值决定了在一个训练周期(epoch)中，模型需要处理多少个批次的数据
             for i in range(interval):
                 start_pt = i * FLAGS.batch_size
+                # 这里计算当前批次的结束索引，确保不会超过数据集的总大小
                 end_pt = min((i + 1) * FLAGS.batch_size, pref_dataset["observations"].shape[0])
+                # 这一段代码的作用是对模型的训练过程进行计时，记录训练所花费的时间
                 with Timer() as train_timer:
-                    # train
+                    # train batch_to_jax(index_batch(...))
+                    # 这里是为了从pref_dataset中抽取一个批次的数据，并将其转换为JAX张量格式，以便用于模型的训练
                     batch = batch_to_jax(index_batch(pref_dataset, shuffled_idx[start_pt:end_pt]))
+                    # ⚠️ 这里调用 reward_model.train(batch)
+                    # 会触发 PrefTransformer.train() -> _train_pref_step()
+                    # 在_train_pref_step()中会调用 self.trans.apply() 
+                    # trans.apply()内部会调用 TransRewardModel.__call__() 进行前向传播!
+
+                    # 训练一步，返回该批次的训练指标
+                    # prefix_metrics: 给指标加前缀，比如'reward +key名字'
                     for key, val in prefix_metrics(reward_model.train(batch), 'reward').items():
                         metrics[key].append(val)
             metrics['train_time'] = train_timer()
         else:
-            # for using early stopping with train loss.
+            # 初始epoch不进行训练，只是为了计算初始的训练损失，以便后续的早停判断 初始的意思是第一个epoch
+            # FLAGS.query_len是每个偏好查询的长度，表示每个轨迹片段包含多少个时间步
             metrics[train_loss] = [float(FLAGS.query_len)]
 
         # eval phase

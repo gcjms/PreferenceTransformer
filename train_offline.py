@@ -143,6 +143,16 @@ def initialize_model():
 
 
 def main(_):
+    """
+    离线强化学习训练的主函数
+    
+    功能流程:
+    1. 创建保存目录和TensorBoard日志记录器
+    2. 初始化环境和数据集
+    3. 创建强化学习智能体(agent)
+    4. 执行训练循环,包括模型更新、日志记录和定期评估
+    """
+    # 构建保存目录路径,包含环境名称、奖励模型类型、注释、随机种子和时间戳
     save_dir = os.path.join(FLAGS.save_dir, 'tb',
                         FLAGS.env_name,
                             f"reward_{FLAGS.use_reward_model}_{FLAGS.model_type}" if FLAGS.use_reward_model else "original",
@@ -150,12 +160,15 @@ def main(_):
                             str(FLAGS.seed),
                             f"{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
+    # 初始化TensorBoard写入器用于记录训练指标
     summary_writer = SummaryWriter(save_dir,
                                    write_to_disk=True)
     os.makedirs(FLAGS.save_dir, exist_ok=True)
 
+    # 创建环境和数据集(可能使用奖励模型重新标记奖励)
     env, dataset = make_env_and_dataset(FLAGS.env_name, FLAGS.seed)
 
+    # 准备配置参数并初始化学习器(Learner)
     kwargs = dict(FLAGS.config)
     agent = Learner(FLAGS.seed,
                     env.observation_space.sample()[np.newaxis],
@@ -163,26 +176,36 @@ def main(_):
                     max_steps=FLAGS.max_steps,
                     **kwargs)
 
+    # 用于保存评估回报的列表
     eval_returns = []
+    
+    # 训练主循环:从1到max_steps
     for i in tqdm(range(1, FLAGS.max_steps + 1), smoothing=0.1, disable=not FLAGS.tqdm):
+        # 从数据集中采样一个批次
         batch = dataset.sample(FLAGS.batch_size)
+        # 使用批次数据更新智能体
         update_info = agent.update(batch)
 
+        # 每隔log_interval步记录训练指标
         if i % FLAGS.log_interval == 0:
             for k, v in update_info.items():
+                # 标量值记录为scalar,向量值记录为histogram
                 if v.ndim == 0:
                     summary_writer.add_scalar(f'training/{k}', v, i)
                 else:
                     summary_writer.add_histogram(f'training/{k}', v, i)
             summary_writer.flush()
 
+        # 每隔eval_interval步评估智能体性能
         if i % FLAGS.eval_interval == 0:
             eval_stats = evaluate(agent, env, FLAGS.eval_episodes)
 
+            # 记录评估指标到TensorBoard
             for k, v in eval_stats.items():
                 summary_writer.add_scalar(f'evaluation/average_{k}s', v, i)
             summary_writer.flush()
 
+            # 保存评估回报并写入到progress.txt文件
             eval_returns.append((i, eval_stats['return']))
             np.savetxt(os.path.join(save_dir, 'progress.txt'),
                        eval_returns,

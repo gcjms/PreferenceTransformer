@@ -28,16 +28,22 @@ def _update_jit(
     target_critic: Model, batch: Batch, discount: float, tau: float,
     expectile: float, temperature: float
 ) -> Tuple[PRNGKey, Model, Model, Model, Model, Model, InfoDict]:
-
+    # expectile 也是为了防止直接argmax得到的Q值被高估 给出更高Q值的critic 但不用argmax去选动作,防止value overestimation
+    # awr也是:学生角度通过a来学习更高的Q的actor，防止actor跑偏
+    # 更新value网络，最小化expectile回归损失
     new_value, value_info = update_v(target_critic, value, batch, expectile)
     key, rng = jax.random.split(rng)
+    # Advantage Weighted Regression (AWR): 算advantage
+    # A = Q - V
+    # 然后用advantage去加权更新actor
+    # 这里的actor更新和SAC不一样，不是最大化Q值，而是最大化加权的行为克隆目标
     new_actor, actor_info = awr_update_actor(key, actor, target_critic,
                                              new_value, batch, temperature)
-
+    # 更新critic网络，最小化TD误差
     new_critic, critic_info = update_q(critic, new_value, batch, discount)
-
+    # 软更新目标critic网络
     new_target_critic = target_update(new_critic, target_critic, tau)
-
+    # 返回一个元组 (Tuple)，里面包含了 5 个主要对象 和 1 个字典
     return rng, new_actor, new_critic, new_value, new_target_critic, {
         **critic_info,
         **value_info,
